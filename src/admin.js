@@ -1,3 +1,6 @@
+// Import Supabase client
+import { supabase as supabaseClient } from './client.js';
+
 // DOM Elements
 const dashboardSection = document.getElementById('dashboard-section');
 const logoutBtn = document.getElementById('logout-btn');
@@ -89,34 +92,78 @@ async function checkExistingSession() {
         // Get current session
         const { data: { session }, error: sessionError } = await supabaseClient.auth.getSession();
         
-        if (sessionError || !session) {
-            console.error('No valid session found:', sessionError || 'No session');
-            redirectToLogin();
+        if (sessionError) {
+            console.error('Session error:', sessionError);
+            // Only redirect if it's a critical error
+            if (sessionError.message.includes('JWT expired') || sessionError.message.includes('Invalid token')) {
+                redirectToLogin();
+            }
             return;
+        }
+
+        // If no session, try to refresh it
+        if (!session) {
+            const { data: refreshData, error: refreshError } = await supabaseClient.auth.refreshSession();
+            if (refreshError || !refreshData.session) {
+                console.error('Failed to refresh session:', refreshError);
+                redirectToLogin();
+                return;
+            }
         }
         
         // Get user data
         const { data: { user }, error: userError } = await supabaseClient.auth.getUser();
         
-        if (userError || !user) {
-            console.error('No user found:', userError || 'No user data');
+        if (userError) {
+            console.error('User error:', userError);
+            // Only redirect on critical user errors
+            if (userError.message.includes('JWT expired') || userError.message.includes('Invalid token')) {
+                redirectToLogin();
+            }
+            return;
+        }
+
+        if (!user) {
+            console.error('No user found');
             redirectToLogin();
             return;
         }
         
         currentUser = user;
         
-        // Check user role in profiles table
-        const { data: profile, error: profileError } = await supabaseClient
-            .from('profiles')
-            .select('role, cohort_ids')
-            .eq('id', user.id)
-            .single();
+        // Check user role in profiles table with retry logic
+        let profile = null;
+        let retryCount = 0;
+        const maxRetries = 3;
         
-        if (profileError) {
-            console.error('Error fetching user profile:', profileError);
-            redirectToLogin();
-            return;
+        while (retryCount < maxRetries) {
+            const { data: profileData, error: profileError } = await supabaseClient
+                .from('profiles')
+                .select('role, cohort_ids')
+                .eq('id', user.id)
+                .single();
+            
+            if (!profileError && profileData) {
+                profile = profileData;
+                break;
+            }
+            
+            console.warn(`Profile fetch attempt ${retryCount + 1} failed:`, profileError);
+            retryCount++;
+            
+            if (retryCount < maxRetries) {
+                // Wait before retrying (exponential backoff)
+                await new Promise(resolve => setTimeout(resolve, Math.pow(2, retryCount) * 1000));
+            }
+        }
+        
+        if (!profile) {
+            console.error('Failed to fetch profile after retries');
+            // Don't redirect immediately, try to continue with default role
+            profile = {
+                role: 'teacher',
+                cohort_ids: []
+            };
         }
         
         if (profile.role !== 'teacher' && profile.role !== 'admin') {
@@ -132,13 +179,52 @@ async function checkExistingSession() {
         // Display user role
         userRoleDisplay.textContent = `Role: ${currentUser.role}`;
         
+        // Set up session refresh
+        setupSessionRefresh();
+        
         // Load cohorts and show dashboard
         await loadTeacherCohorts();
         showDashboard();
     } catch (error) {
         console.error('Error verifying session:', error);
-        redirectToLogin();
+        // Only redirect on critical errors
+        if (error.message.includes('JWT expired') || error.message.includes('Invalid token')) {
+            redirectToLogin();
+        }
     }
+}
+
+// Add session refresh functionality
+function setupSessionRefresh() {
+    // Clear any existing refresh interval
+    if (window.sessionRefreshInterval) {
+        clearInterval(window.sessionRefreshInterval);
+    }
+
+    // Refresh session every 30 minutes
+    const refreshInterval = setInterval(async () => {
+        try {
+            const { data, error } = await supabaseClient.auth.refreshSession();
+            if (error) {
+                console.error('Session refresh error:', error);
+                // Only clear interval and redirect on critical errors
+                if (error.message.includes('JWT expired') || error.message.includes('Invalid token')) {
+                    clearInterval(refreshInterval);
+                    redirectToLogin();
+                }
+            }
+        } catch (error) {
+            console.error('Session refresh failed:', error);
+            // Only clear interval and redirect on critical errors
+            if (error.message.includes('JWT expired') || error.message.includes('Invalid token')) {
+                clearInterval(refreshInterval);
+                redirectToLogin();
+            }
+        }
+    }, 30 * 60 * 1000); // 30 minutes
+
+    // Store the interval ID for cleanup
+    window.sessionRefreshInterval = refreshInterval;
 }
 
 function redirectToLogin() {
@@ -148,6 +234,11 @@ function redirectToLogin() {
 
 async function handleLogout() {
     try {
+        // Clear session refresh interval
+        if (window.sessionRefreshInterval) {
+            clearInterval(window.sessionRefreshInterval);
+        }
+
         const { error } = await supabaseClient.auth.signOut();
         if (error) throw error;
         
@@ -200,34 +291,23 @@ async function loadTeacherCohorts() {
         console.log('Loading cohorts for user:', currentUser);
         console.log('Cohort IDs:', currentUser.cohort_ids);
 
-        // If no cohort IDs, show placeholder data
+        // If no cohort IDs, show a message to the user
         if (!currentUser.cohort_ids || currentUser.cohort_ids.length === 0) {
-            console.warn('No cohort IDs found in user profile. Creating test data for development.');
-            // Add placeholder options
-            const testCohortOptions = `
-                <div class="checkbox-item">
-                    <input type="checkbox" id="cohort-test-1" name="cohort" value="test-cohort-1">
-                    <label for="cohort-test-1">Test Cohort 1</label>
-                </div>
-                <div class="checkbox-item">
-                    <input type="checkbox" id="cohort-test-2" name="cohort" value="test-cohort-2">
-                    <label for="cohort-test-2">Test Cohort 2</label>
+            console.warn('No cohort IDs found in user profile.');
+            cohortCheckboxes.innerHTML = `
+                <div class="no-cohorts-message">
+                    <p>You don't have any cohorts assigned yet.</p>
+                    <p>Please contact your administrator to get access to cohorts.</p>
                 </div>
             `;
-            cohortCheckboxes.innerHTML = testCohortOptions;
-            
-            // Keep the select element for invites
-            const testSelectOptions = `
-                <option value="test-cohort-1">Test Cohort 1</option>
-                <option value="test-cohort-2">Test Cohort 2</option>
-            `;
-            inviteCohortSelect.innerHTML = testSelectOptions;
+            inviteCohortSelect.innerHTML = '<option value="">No cohorts available</option>';
             return;
         }
 
         // Convert string cohort IDs to UUIDs if needed
         const cohortIds = currentUser.cohort_ids.map(id => id.toString());
 
+        // First, verify the cohorts exist and are accessible
         const { data: cohorts, error } = await supabaseClient
             .from('cohorts')
             .select('id, code, label, survey_id')
@@ -235,97 +315,89 @@ async function loadTeacherCohorts() {
 
         if (error) {
             console.error('Error loading cohorts from database:', error);
-            // Add placeholder options since database call failed
-            const testCohortOptions = `
-                <div class="checkbox-item">
-                    <input type="checkbox" id="cohort-dev-1" name="cohort" value="dev-cohort-1">
-                    <label for="cohort-dev-1">Development Cohort 1</label>
-                </div>
-                <div class="checkbox-item">
-                    <input type="checkbox" id="cohort-dev-2" name="cohort" value="dev-cohort-2">
-                    <label for="cohort-dev-2">Development Cohort 2</label>
-                </div>
-            `;
-            cohortCheckboxes.innerHTML = testCohortOptions;
-            
-            // Keep the select element for invites
-            const testSelectOptions = `
-                <option value="dev-cohort-1">Development Cohort 1</option>
-                <option value="dev-cohort-2">Development Cohort 2</option>
-            `;
-            inviteCohortSelect.innerHTML = testSelectOptions;
-            return;
+            throw new Error('Could not load cohorts from database');
         }
 
         console.log('Loaded cohorts:', cohorts);
 
-        if (cohorts && cohorts.length > 0) {
-            // Update select element for invites
-            const selectOptions = cohorts
-                .map(cohort => `<option value="${cohort.id}">${cohort.label} (${cohort.code})</option>`)
-                .join('');
-            inviteCohortSelect.innerHTML = selectOptions;
-            
-            // Update checkboxes for cohort selection
-            const checkboxItems = cohorts
-                .map(cohort => `
-                    <div class="checkbox-item">
-                        <input type="checkbox" id="cohort-${cohort.id}" name="cohort" value="${cohort.id}">
-                        <label for="cohort-${cohort.id}">${cohort.label} (${cohort.code})</label>
-                    </div>
-                `)
-                .join('');
-            cohortCheckboxes.innerHTML = checkboxItems;
-            
-            // Add selected cohorts display area
-            const selectedDisplay = document.createElement('div');
-            selectedDisplay.id = 'selected-cohorts-display';
-            selectedDisplay.className = 'selected-cohorts';
-            selectedDisplay.innerHTML = 'No cohorts selected';
-            cohortCheckboxes.after(selectedDisplay);
-            
-            // Add event listeners to update selected display
-            const checkboxes = document.querySelectorAll('input[name="cohort"]');
-            checkboxes.forEach(checkbox => {
-                checkbox.addEventListener('change', updateSelectedCohortsDisplay);
-            });
-
-            // Add cohort survey mapping to each checkbox for validation
-            const cohortSurveyMapping = {};
-            cohorts.forEach(cohort => {
-                cohortSurveyMapping[cohort.id] = cohort.survey_id;
-            });
-            
-            // Store this mapping in a data attribute on the checkbox container
-            const checkboxContainer = document.getElementById('cohort-checkboxes');
-            if (checkboxContainer) {
-                checkboxContainer.setAttribute('data-cohort-surveys', JSON.stringify(cohortSurveyMapping));
-            }
-        } else {
+        if (!cohorts || cohorts.length === 0) {
             console.warn('No cohorts found for the given IDs');
-            // Add placeholder options
-            const testCohortOptions = `
-                <div class="checkbox-item">
-                    <input type="checkbox" id="cohort-no-results-1" name="cohort" value="no-results-1">
-                    <label for="cohort-no-results-1">No Assigned Cohorts (Test 1)</label>
-                </div>
-                <div class="checkbox-item">
-                    <input type="checkbox" id="cohort-no-results-2" name="cohort" value="no-results-2">
-                    <label for="cohort-no-results-2">No Assigned Cohorts (Test 2)</label>
+            cohortCheckboxes.innerHTML = `
+                <div class="no-cohorts-message">
+                    <p>No cohorts found for your account.</p>
+                    <p>Please contact your administrator to get access to cohorts.</p>
                 </div>
             `;
-            cohortCheckboxes.innerHTML = testCohortOptions;
-            
-            // Keep the select element for invites
-            const testSelectOptions = `
-                <option value="no-results-1">No Assigned Cohorts (Test 1)</option>
-                <option value="no-results-2">No Assigned Cohorts (Test 2)</option>
-            `;
-            inviteCohortSelect.innerHTML = testSelectOptions;
+            inviteCohortSelect.innerHTML = '<option value="">No cohorts available</option>';
+            return;
         }
+
+        // Update select element for invites
+        const selectOptions = cohorts
+            .map(cohort => `<option value="${cohort.id}">${cohort.label} (${cohort.code})</option>`)
+            .join('');
+        inviteCohortSelect.innerHTML = selectOptions;
+        
+        // Update checkboxes for cohort selection
+        const checkboxItems = cohorts
+            .map(cohort => `
+                <div class="checkbox-item">
+                    <input type="checkbox" id="cohort-${cohort.id}" name="cohort" value="${cohort.id}">
+                    <label for="cohort-${cohort.id}">${cohort.label} (${cohort.code})</label>
+                </div>
+            `)
+            .join('');
+        cohortCheckboxes.innerHTML = checkboxItems;
+        
+        // Add selected cohorts display area
+        const selectedDisplay = document.createElement('div');
+        selectedDisplay.id = 'selected-cohorts-display';
+        selectedDisplay.className = 'selected-cohorts';
+        selectedDisplay.innerHTML = 'No cohorts selected';
+        cohortCheckboxes.after(selectedDisplay);
+        
+        // Add event listeners to update selected display
+        const checkboxes = document.querySelectorAll('input[name="cohort"]');
+        checkboxes.forEach(checkbox => {
+            checkbox.addEventListener('change', updateSelectedCohortsDisplay);
+        });
+
+        // Add cohort survey mapping to each checkbox for validation
+        const cohortSurveyMapping = {};
+        cohorts.forEach(cohort => {
+            cohortSurveyMapping[cohort.id] = cohort.survey_id;
+        });
+        
+        // Store this mapping in a data attribute on the checkbox container
+        const checkboxContainer = document.getElementById('cohort-checkboxes');
+        if (checkboxContainer) {
+            checkboxContainer.setAttribute('data-cohort-surveys', JSON.stringify(cohortSurveyMapping));
+        }
+
+        // Verify participant access
+        const { data: participants, error: participantError } = await supabaseClient
+            .from('participants')
+            .select('cohort_id')
+            .in('cohort_id', cohortIds)
+            .limit(1);
+
+        if (participantError) {
+            console.error('Error verifying participant access:', participantError);
+            throw new Error('Could not verify access to cohort participants');
+        }
+
+        console.log('Verified participant access:', participants);
+
     } catch (error) {
         console.error('Error loading cohorts:', error);
-        alert('Error loading cohorts: ' + error.message);
+        // Show error message to user
+        cohortCheckboxes.innerHTML = `
+            <div class="error-message">
+                <p>Error loading cohorts: ${error.message}</p>
+                <p>Please try refreshing the page or contact support if the issue persists.</p>
+            </div>
+        `;
+        inviteCohortSelect.innerHTML = '<option value="">Error loading cohorts</option>';
         throw error; // Rethrow for handling in the calling function
     }
 }
@@ -808,8 +880,15 @@ async function loadCohortResults() {
         // Calculate statistics
         const stats = calculateStats(responses);
         
-        // Display results
-        displayCohortAverages(stats, 'Cohort Overview', responses);
+        // Debug: Log the stats to understand what we're working with
+        console.log('Stats calculated:', {
+            totalStats: stats.length,
+            statsKeys: stats.map(s => s.question_key),
+            uniqueKeys: [...new Set(stats.map(s => s.question_key))].length
+        });
+        
+        // Display results - pass both original and filtered stats
+        displayCohortAverages(stats, 'Cohort Overview', responses, participants);
         
         // Check for incomplete surveys
         try {
@@ -818,14 +897,20 @@ async function loadCohortResults() {
             // Determine required questions for these surveys
             let requiredQuestionCount = 0;
             try {
-                const surveyQuestions = currentSurveys[selectedCohorts[0]]?.json_config?.questions || [];
-                requiredQuestionCount = surveyQuestions.filter(q => q.required).length;
+                // Use statements instead of questions since that's what our survey format uses
+                const surveyStatements = currentSurveys[selectedCohorts[0]]?.json_config?.statements || [];
+                requiredQuestionCount = surveyStatements.filter(s => s.required).length;
+                console.log('Required questions calculation:', {
+                    totalStatements: surveyStatements.length,
+                    requiredStatements: surveyStatements.filter(s => s.required).length,
+                    requiredQuestionCount: requiredQuestionCount
+                });
             } catch (e) {
                 console.error('Error determining required questions:', e);
                 requiredQuestionCount = 10; // Fallback to a default number
             }
             
-            // Group responses by participant
+            // Group responses by participant - count ALL responses, not just current survey ones
             const responsesByParticipant = {};
             responses.forEach(response => {
                 if (!responsesByParticipant[response.participant_id]) {
@@ -834,7 +919,16 @@ async function loadCohortResults() {
                 responsesByParticipant[response.participant_id]++;
             });
             
+            console.log('Response count by participant:', {
+                totalParticipants: participants.length,
+                participantsWithResponses: Object.keys(responsesByParticipant).length,
+                requiredQuestionCount: requiredQuestionCount,
+                sampleParticipantCounts: Object.entries(responsesByParticipant).slice(0, 5)
+            });
+            
             // Find participants with incomplete surveys
+            // IMPORTANT: We count ALL responses, not just current survey responses
+            // This is because participants might have completed a different survey version
             const incomplete = participants
                 .filter(p => {
                     const responseCount = responsesByParticipant[p.id] || 0;
@@ -844,6 +938,13 @@ async function loadCohortResults() {
                     id: p.id,
                     email: participantEmails.get(p.user_id) || 'Unknown'
                 }));
+            
+            console.log('Incomplete surveys calculation:', {
+                totalParticipants: participants.length,
+                incompleteCount: incomplete.length,
+                completeCount: participants.length - incomplete.length,
+                note: 'Counting ALL responses, not just current survey responses'
+            });
             
             displayIncompleteSurveys(incomplete);
         } catch (error) {
@@ -870,37 +971,64 @@ async function loadCohortResults() {
 
 function calculateStats(responses) {
     const stats = {};
-    
+
+    // Debug: Log the incoming responses
+    console.log('calculateStats called with responses:', {
+        totalResponses: responses.length,
+        uniqueQuestionKeys: [...new Set(responses.map(r => r.question_key))].length,
+        questionKeys: [...new Set(responses.map(r => r.question_key))].sort()
+    });
+
+    // Debug: Show the actual question keys to understand what's in the database
+    const allQuestionKeys = [...new Set(responses.map(r => r.question_key))].sort();
+    console.log('All question keys in database responses:', allQuestionKeys);
+
+    // Calculate total unique participants from all responses
+    const totalUniqueParticipants = new Set(responses.map(r => r.participant_id)).size;
+    console.log('Total unique participants in calculateStats:', totalUniqueParticipants);
+
     // First, group responses by question key and participant to avoid counting duplicates
     const uniqueResponses = {};
-    
+
     responses.forEach(response => {
         const key = `${response.participant_id}_${response.question_key}`;
         // Keep only the last response in case of duplicates
         uniqueResponses[key] = response;
     });
-    
+
+    // Debug: Log the unique responses
+    console.log('Unique responses after deduplication:', {
+        totalUniqueResponses: Object.keys(uniqueResponses).length,
+        uniqueQuestionKeys: [...new Set(Object.values(uniqueResponses).map(r => r.question_key))].length
+    });
+
     // Process the unique responses
     Object.values(uniqueResponses).forEach(response => {
         const questionKey = response.question_key;
-        
+
         if (!stats[questionKey]) {
             stats[questionKey] = {
                 sum: 0,
                 count: 0,
                 dontUnderstand: 0,
-                totalParticipants: 0,
+                totalParticipants: totalUniqueParticipants, // Use total participants, not per-question count
                 values: [] // Store all values for standard deviation calculation
             };
         }
-        
-        // Count this as a response for this question
-        stats[questionKey].totalParticipants++;
-        
+
+        // Don't increment totalParticipants here - it should be the same for all questions
+        // stats[questionKey].totalParticipants++; // REMOVED THIS LINE
+
+        // Debug: Log the dont_understand value for this response
+        if (response.dont_understand !== undefined && response.dont_understand !== null) {
+            console.log(`Response for ${questionKey}: dont_understand = ${response.dont_understand}, type: ${typeof response.dont_understand}`);
+        }
+
         if (response.dont_understand) {
             stats[questionKey].dontUnderstand++;
+            console.log(`Incremented dontUnderstand for ${questionKey}, now: ${stats[questionKey].dontUnderstand}`);
         }
-        
+
         if (response.likert_value !== null) {
             stats[questionKey].sum += response.likert_value;
             stats[questionKey].count++;
@@ -908,7 +1036,7 @@ function calculateStats(responses) {
         }
     });
     
-    return Object.entries(stats).map(([key, data]) => {
+    const result = Object.entries(stats).map(([key, data]) => {
         // Calculate average
         const average = data.count > 0 ? data.sum / data.count : 0;
         
@@ -931,13 +1059,23 @@ function calculateStats(responses) {
             question_key: key,
             average,
             stdDev,
+            dontUnderstand: data.dontUnderstand,
             dontUnderstandPercentage,
             totalParticipants: data.totalParticipants
         };
     });
+    
+    // Debug: Log the final result
+    console.log('calculateStats final result:', {
+        totalStats: result.length,
+        statsKeys: result.map(s => s.question_key).sort(),
+        duplicateCheck: result.length === [...new Set(result.map(s => s.question_key))].length ? 'No duplicates' : 'DUPLICATES FOUND!'
+    });
+    
+    return result;
 }
 
-function displayCohortAverages(stats, title = 'Cohort Overview', responses = []) {
+function displayCohortAverages(stats, title = 'Cohort Overview', responses = [], participants = []) {
     // Store responses globally for use in details view
     allResponses = responses;
     
@@ -977,6 +1115,120 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
         const surveyConfig = surveyData.json_config || {};
         console.log('Survey config:', surveyConfig);
         
+        // Debug: Log the structure of the survey config
+        console.log('Survey config structure:', {
+            hasContinua: !!surveyConfig.continua,
+            hasStatements: !!surveyConfig.statements,
+            hasQuestions: !!surveyConfig.questions,
+            continuaKeys: Object.keys(surveyConfig.continua || {}),
+            statementsCount: (surveyConfig.statements || []).length,
+            questionsCount: (surveyConfig.questions || []).length,
+            statementIds: (surveyConfig.statements || []).map(s => s.id).sort(),
+            questionIds: (surveyConfig.questions || []).map(q => q.id).sort()
+        });
+        
+        // ID mapping from legacy to new survey questions
+        const legacyToNewIdMap = {
+            'freedom_rules_L_1': 'rules_1',
+            'freedom_rules_L_2': 'rules_2',
+            'freedom_rules_L_3': 'rules_3',
+            'freedom_rules_R_1': 'rules_4',
+            'freedom_rules_R_2': 'rules_5',
+            'freedom_rules_R_3': 'rules_6',
+            'equity_earn_L_1': 'equity_1',
+            'equity_earn_L_2': 'equity_2',
+            'equity_earn_L_3': 'equity_3',
+            'equity_earn_R_1': 'equity_4',
+            'equity_earn_R_2': 'equity_5',
+            'equity_earn_R_3': 'equity_6',
+            'techno_L_1': 'tech_1',
+            'techno_L_2': 'tech_2',
+            'techno_L_3': 'tech_3',
+            'techno_R_1': 'tech_4',
+            'techno_R_2': 'tech_5',
+            'techno_R_3': 'tech_6',
+            'planet_human_L_1': 'planet_1',
+            'planet_human_L_2': 'planet_2',
+            'planet_human_L_3': 'planet_3',
+            'planet_human_R_1': 'planet_4',
+            'planet_human_R_2': 'planet_5',
+            'planet_human_R_3': 'planet_6'
+        };
+        
+        // Map legacy question IDs to new ones and merge responses
+        const mappedStats = mapLegacyToNewQuestions(stats, legacyToNewIdMap);
+        console.log('Mapped stats result:', {
+            originalStats: stats.length,
+            mappedStats: mappedStats.length,
+            mappedKeys: mappedStats.map(s => s.question_key).sort()
+        });
+        
+        // Filter to only include question keys that belong to the current survey
+        const currentSurveyQuestionKeys = new Set((surveyConfig.statements || []).map(s => s.id));
+        const filteredStats = mappedStats.filter(stat => currentSurveyQuestionKeys.has(stat.question_key));
+        
+        // For "Don't understand" display, show ALL questions that have "Don't understand" responses
+        // but use current survey text when available
+        const allStatsWithDontUnderstand = [...mappedStats];
+        
+        console.log('Question filtering:', {
+            originalStats: stats.length,
+            mappedStats: mappedStats.length,
+            currentSurveyQuestions: currentSurveyQuestionKeys.size,
+            filteredStats: filteredStats.length,
+            filteredKeys: filteredStats.map(s => s.question_key).sort()
+        });
+        
+        // Debug: Show which questions have "Don't understand" responses
+        const questionsWithDontUnderstand = stats.filter(stat => stat.dontUnderstand > 0);
+        console.log('Questions with "Don\'t understand" responses:', questionsWithDontUnderstand.map(s => ({
+            question: s.question_key,
+            dontUnderstand: s.dontUnderstand,
+            totalParticipants: s.totalParticipants,
+            percentage: s.dontUnderstandPercentage
+        })));
+        
+        // Debug: Check which cohort/survey these responses belong to
+        console.log('Investigating response sources...');
+        const allQuestionKeys = [...new Set(allResponses.map(r => r.question_key))];
+        const currentSurveyKeys = new Set((surveyConfig.statements || []).map(s => s.id));
+        const legacyKeys = allQuestionKeys.filter(key => !currentSurveyKeys.has(key));
+        
+        console.log('Question key analysis:', {
+            totalQuestionKeys: allQuestionKeys.length,
+            currentSurveyKeys: currentSurveyKeys.size,
+            legacyKeys: legacyKeys.length,
+            legacyQuestionKeys: legacyKeys.sort(),
+            currentSurveyQuestionKeys: [...currentSurveyKeys].sort()
+        });
+        
+        // Debug: Check participant counts before and after filtering
+        const originalParticipantIds = new Set();
+        const filteredParticipantIds = new Set();
+        
+        // Get participant IDs from original stats
+        stats.forEach(stat => {
+            const questionResponses = allResponses.filter(r => r.question_key === stat.question_key);
+            questionResponses.forEach(r => originalParticipantIds.add(r.participant_id));
+        });
+        
+        // Get participant IDs from filtered stats
+        filteredStats.forEach(stat => {
+            const questionResponses = allResponses.filter(r => r.question_key === stat.question_key);
+            questionResponses.forEach(r => filteredParticipantIds.add(r.participant_id));
+        });
+        
+        console.log('Participant count comparison:', {
+            originalParticipantCount: originalParticipantIds.size,
+            filteredParticipantCount: filteredParticipantIds.size,
+            lostParticipants: originalParticipantIds.size - filteredParticipantIds.size
+        });
+        
+        // IMPORTANT: We need to count participants based on ALL their responses, not just current survey responses
+        // This is because participants might have answered questions from different survey versions
+        const allParticipantIds = new Set(allResponses.map(r => r.participant_id));
+        console.log('Total unique participants in responses:', allParticipantIds.size);
+        
         // Get continua and statements from survey config
         const continua = surveyConfig.continua || {};
         const statements = surveyConfig.statements || [];
@@ -1015,31 +1267,49 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
                     scores: [],
                     dontUnderstandPercentage: 0,
                     average: 0,
-                    details: []
+                    details: [],
+                    participantCount: 0 // Add participant count tracking
                 };
             });
             
-            // Process each stat and assign to proper continuum
-            stats.forEach(stat => {
-                const mapping = questionContinuumMap[stat.question_key];
-                if (mapping && mapping.continuum) {
-                    const continuumKey = mapping.continuum;
+                    // Process each stat and assign to proper continuum
+        filteredStats.forEach(stat => {
+            const mapping = questionContinuumMap[stat.question_key];
+            if (mapping && mapping.continuum) {
+                const continuumKey = mapping.continuum;
+                
+                // Only process if this continuum is in our survey
+                if (continuaStats[continuumKey]) {
+                    // Apply value adjustment based on alignment
+                    let value = stat.average;
                     
-                    // Only process if this continuum is in our survey
-                    if (continuaStats[continuumKey]) {
-                        // Apply value adjustment based on alignment
-                        let value = stat.average;
-                        
-                        // If alignment is "right", reverse the value for consistent scoring
-                        if (mapping.alignment === 'right') {
-                            value = -value; // Invert the value
-                        }
-                        
-                        continuaStats[continuumKey].scores.push(value);
-                        continuaStats[continuumKey].details.push(stat);
+                    // If alignment is "right", reverse the value for consistent scoring
+                    if (mapping.alignment === 'right') {
+                        value = -value; // Invert the value
                     }
+                    
+                    // IMPORTANT: Fix the participant count to use the total participants, not just filtered ones
+                    const correctedStat = {
+                        ...stat,
+                        totalParticipants: allParticipantIds.size // Use total participants from all responses
+                    };
+                    
+                    continuaStats[continuumKey].scores.push(value);
+                    continuaStats[continuumKey].details.push(correctedStat);
+                    
+                    // Count participants for this continuum based on ALL responses, not just filtered ones
+                    const continuumQuestionKeys = statements
+                        .filter(s => s.continuum === continuumKey)
+                        .map(s => s.id);
+                    
+                    const continuumResponses = allResponses.filter(r => 
+                        continuumQuestionKeys.includes(r.question_key)
+                    );
+                    const continuumParticipantIds = new Set(continuumResponses.map(r => r.participant_id));
+                    continuaStats[continuumKey].participantCount = continuumParticipantIds.size;
                 }
-            });
+            }
+        });
             
             // Calculate averages for each continuum
             Object.keys(continuaStats).forEach(continuumKey => {
@@ -1049,12 +1319,23 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
                     continuaStats[continuumKey].average = sum / scores.length;
                 }
             });
+            
+            // Debug: Log participant counts for each continuum
+            console.log('Continuum participant counts:', Object.entries(continuaStats).map(([key, data]) => ({
+                continuum: key,
+                participantCount: data.participantCount,
+                scoresCount: data.scores.length,
+                average: data.average
+            })));
+            
+            // Also log the raw continuaStats object for debugging
+            console.log('Raw continuaStats object:', continuaStats);
         } else {
             // FALLBACK APPROACH: Infer groups from question keys (e.g., rules_energy_5 → rules_energy)
             const groupedStats = {};
             
             // First pass: group stats by inferred category
-            stats.forEach(stat => {
+            filteredStats.forEach(stat => {
                 // Extract the base category from question_key (e.g., "rules_energy" from "rules_energy_5")
                 const parts = stat.question_key.split('_');
                 if (parts.length >= 2) {
@@ -1108,6 +1389,28 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
             });
         }
         
+        // Create a summary section showing participant counts
+        const summaryContainer = document.createElement('div');
+        summaryContainer.className = 'cohort-summary';
+        summaryContainer.innerHTML = `
+            <h3>Cohort Summary</h3>
+            <div class="summary-stats">
+                <div class="summary-stat">
+                    <strong>Total Participants:</strong> ${participants.length}
+                </div>
+                <div class="summary-stat">
+                    <strong>Participants with Responses:</strong> ${allParticipantIds.size}
+                </div>
+                <div class="summary-stat">
+                    <strong>Current Survey Questions:</strong> ${filteredStats.length}
+                </div>
+                <div class="summary-stat">
+                    <strong>Total Questions in Database:</strong> ${stats.length}
+                </div>
+            </div>
+        `;
+        cohortAverages.appendChild(summaryContainer);
+        
         // Create the continuum visualization container
         const continuaContainer = document.createElement('div');
         continuaContainer.className = 'continuum-grid';
@@ -1128,13 +1431,14 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
         actionButtonsContainer.id = 'cohort-action-buttons';
         
         // Create the three buttons
-        const dontUnderstandBtn = document.createElement('button');
+                           const dontUnderstandBtn = document.createElement('button');
         dontUnderstandBtn.className = 'btn primary action-btn';
         dontUnderstandBtn.id = 'dont-understand-btn';
         dontUnderstandBtn.textContent = "Don't understand";
         dontUnderstandBtn.addEventListener('click', function() {
             console.log("Don't understand button clicked");
-            showDontUnderstandTable(stats, allResponses);
+            // Pass mapped stats for "Don't understand" display, which includes legacy questions mapped to new ones
+            showDontUnderstandTable(mappedStats, allResponses);
         });
         
         const agreementBtn = document.createElement('button');
@@ -1143,7 +1447,7 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
         agreementBtn.textContent = "Agreement";
         agreementBtn.addEventListener('click', function() {
             console.log("Agreement button clicked");
-            showStandardDeviationTable(stats, 'ascending', allResponses);
+            showStandardDeviationTable(filteredStats, 'ascending', allResponses);
         });
         
         const disagreementBtn = document.createElement('button');
@@ -1152,7 +1456,7 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
         disagreementBtn.textContent = "Disagreement";
         disagreementBtn.addEventListener('click', function() {
             console.log("Disagreement button clicked");
-            showStandardDeviationTable(stats, 'descending', allResponses);
+            showStandardDeviationTable(filteredStats, 'descending', allResponses);
         });
         
         // Append buttons to container
@@ -1173,9 +1477,9 @@ function displayCohortAverages(stats, title = 'Cohort Overview', responses = [])
         const statCardsContainer = document.createElement('div');
         statCardsContainer.className = 'stat-cards-container';
         
-        // Group stats by continuum
+        // Group stats by continuum - use filtered stats for current survey questions
         const statsByContinuum = {};
-        stats.forEach(stat => {
+        filteredStats.forEach(stat => {
             const mapping = questionContinuumMap[stat.question_key];
             if (mapping && mapping.continuum) {
                 if (!statsByContinuum[mapping.continuum]) {
@@ -2049,8 +2353,21 @@ function showDontUnderstandTable(stats, allResponses) {
     
     continuumStats.appendChild(headerContainer);
     
+    // Filter to only show questions that actually have "Don't understand" responses
+    const statsWithDontUnderstand = stats.filter(stat => stat.dontUnderstand > 0);
+    
     // Sort stats by don't understand percentage (highest to lowest)
-    const sortedStats = [...stats].sort((a, b) => b.dontUnderstandPercentage - a.dontUnderstandPercentage);
+    const sortedStats = [...statsWithDontUnderstand].sort((a, b) => b.dontUnderstandPercentage - a.dontUnderstandPercentage);
+    
+    console.log('Filtered to questions with "Don\'t understand" responses:', {
+        totalStats: stats.length,
+        statsWithDontUnderstand: statsWithDontUnderstand.length,
+        questionsWithDontUnderstand: statsWithDontUnderstand.map(s => ({
+            question: s.question_key,
+            dontUnderstand: s.dontUnderstand,
+            percentage: s.dontUnderstandPercentage
+        }))
+    });
     
     // Create table
     const table = document.createElement('table');
@@ -2099,22 +2416,14 @@ function showDontUnderstandTable(stats, allResponses) {
     // Get the survey configuration for question texts
     const surveyData = currentSurveys[selectedCohorts[0]];
     const surveyConfig = surveyData?.json_config || {};
-    const questions = surveyConfig.questions || [];
     const statements = surveyConfig.statements || [];
     const continua = surveyConfig.continua || {};
     
-    // Map to hold question keys to their text - check both questions and statements
+    // Map to hold question keys to their text - use only statements
     const questionTextMap = {};
     const questionContinuumMap = {};
     
-    // First try to get from questions array
-    questions.forEach(q => {
-        if (q.id && q.text) {
-            questionTextMap[q.id] = q.text;
-        }
-    });
-    
-    // Also check statements array and build continuum mapping
+    // Process statements array and build continuum mapping
     statements.forEach(s => {
         if (s.id && s.text) {
             questionTextMap[s.id] = s.text;
@@ -2134,7 +2443,17 @@ function showDontUnderstandTable(stats, allResponses) {
         // Question text cell
         const questionCell = document.createElement('td');
         // Use the question text if available, otherwise use the key
-        questionCell.textContent = questionTextMap[stat.question_key] || stat.question_key;
+        const questionText = questionTextMap[stat.question_key];
+        if (questionText) {
+            questionCell.textContent = questionText;
+        } else {
+            // For old survey questions without text mappings, show a formatted version of the ID
+            const formattedId = stat.question_key
+                .split('_')
+                .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+                .join(' ');
+            questionCell.textContent = `${formattedId} (Legacy Question)`;
+        }
         row.appendChild(questionCell);
         
         // Don't understand percentage cell
@@ -2327,22 +2646,14 @@ function showStandardDeviationTable(stats, order, allResponses) {
     // Get the survey configuration for question texts and continuum mapping
     const surveyData = currentSurveys[selectedCohorts[0]];
     const surveyConfig = surveyData?.json_config || {};
-    const questions = surveyConfig.questions || [];
     const statements = surveyConfig.statements || [];
     const continua = surveyConfig.continua || {};
     
-    // Map to hold question keys to their text - check both questions and statements
+    // Map to hold question keys to their text - use only statements
     const questionTextMap = {};
     const questionContinuumMap = {};
     
-    // First try to get from questions array
-    questions.forEach(q => {
-        if (q.id && q.text) {
-            questionTextMap[q.id] = q.text;
-        }
-    });
-    
-    // Also check statements array and build continuum mapping
+    // Process statements array and build continuum mapping
     statements.forEach(s => {
         if (s.id && s.text) {
             questionTextMap[s.id] = s.text;
@@ -2362,7 +2673,17 @@ function showStandardDeviationTable(stats, order, allResponses) {
         // Question text cell
         const questionCell = document.createElement('td');
         // Use the question text if available, otherwise use the key
-        questionCell.textContent = questionTextMap[stat.question_key] || stat.question_key;
+        const questionText = questionTextMap[stat.question_key];
+        if (questionText) {
+            questionCell.textContent = questionText;
+        } else {
+            // For old survey questions without text mappings, show a formatted version of the ID
+            const formattedId = stat.question_key
+                .split('_')
+                .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+                .join(' ');
+            questionCell.textContent = `${formattedId} (Legacy Question)`;
+        }
         row.appendChild(questionCell);
         
         // Standard deviation cell
@@ -2446,4 +2767,69 @@ function showStandardDeviationTable(stats, order, allResponses) {
         continuumDetails.scrollIntoView({ behavior: 'smooth', block: 'start' });
         console.log('Scrolled to continuumDetails');
     }, 100);
+}
+
+// Function to map legacy question IDs to new ones and merge responses
+function mapLegacyToNewQuestions(stats, legacyToNewIdMap) {
+    console.log('Mapping legacy question IDs to new survey questions...');
+    
+    // Create a map to store merged stats by new question ID
+    const mergedStatsMap = new Map();
+    
+    stats.forEach(stat => {
+        const legacyId = stat.question_key;
+        const newId = legacyToNewIdMap[legacyId];
+        
+        if (newId) {
+            // This is a legacy question that maps to a new one
+            console.log(`Mapping legacy question "${legacyId}" to new question "${newId}"`);
+            
+            if (mergedStatsMap.has(newId)) {
+                // Merge with existing stats for this new question ID
+                const existingStat = mergedStatsMap.get(newId);
+                const mergedStat = {
+                    ...existingStat,
+                    // Combine participant counts (use the maximum)
+                    totalParticipants: Math.max(existingStat.totalParticipants, stat.totalParticipants),
+                    // Combine "don't understand" counts
+                    dontUnderstand: (existingStat.dontUnderstand || 0) + (stat.dontUnderstand || 0),
+                    // Recalculate percentage
+                    dontUnderstandPercentage: 0 // Will be recalculated below
+                };
+                
+                // Recalculate the percentage
+                if (mergedStat.totalParticipants > 0) {
+                    mergedStat.dontUnderstandPercentage = (mergedStat.dontUnderstand / mergedStat.totalParticipants) * 100;
+                }
+                
+                mergedStatsMap.set(newId, mergedStat);
+            } else {
+                // Create new stat with the new question ID
+                const mappedStat = {
+                    ...stat,
+                    question_key: newId,
+                    originalLegacyId: legacyId // Keep track of the original ID for debugging
+                };
+                mergedStatsMap.set(newId, mappedStat);
+            }
+        } else {
+            // This is already a new question ID, keep as is
+            if (!mergedStatsMap.has(legacyId)) {
+                mergedStatsMap.set(legacyId, stat);
+            }
+        }
+    });
+    
+    // Convert map back to array
+    const mergedStats = Array.from(mergedStatsMap.values());
+    
+    console.log('Mapping result:', {
+        totalOriginal: stats.length,
+        totalMerged: mergedStats.length,
+        legacyQuestionsMapped: stats.filter(s => legacyToNewIdMap[s.question_key]).length,
+        newQuestions: mergedStats.filter(s => !s.originalLegacyId).length,
+        mergedKeys: mergedStats.map(s => s.question_key).sort()
+    });
+    
+    return mergedStats;
 } 

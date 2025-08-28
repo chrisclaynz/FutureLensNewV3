@@ -2219,6 +2219,43 @@ button:disabled {
     display: none;
 }
 
+/* No data message styling */
+.no-data-message {
+    text-align: center;
+    padding: 40px 20px;
+    background: #f8f9fa;
+    border-radius: 8px;
+    border: 1px solid #e9ecef;
+    margin: 20px 0;
+}
+
+.no-data-message h3 {
+    color: #6c757d;
+    margin-bottom: 15px;
+    font-size: 1.3em;
+}
+
+.no-data-message p {
+    color: #6c757d;
+    margin-bottom: 10px;
+    line-height: 1.5;
+}
+
+.no-data-message ul {
+    text-align: left;
+    max-width: 400px;
+    margin: 15px auto;
+    color: #6c757d;
+}
+
+.no-data-message li {
+    margin-bottom: 5px;
+}
+
+.no-data-message strong {
+    color: #495057;
+}
+
 /* Centered text */
 .text-center {
     text-align: center;
